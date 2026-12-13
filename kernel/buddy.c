@@ -8,32 +8,20 @@
 
 // Buddy allocator
 
-static int nsizes; // the number of entries in bd_sizes array
+static int nsizes; // число классов размеров
 
 #define LEAF_SIZE   16                        // The smallest block size
-#define MAXSIZE     (nsizes - 1)              // Largest index in bd_sizes array
+#define MAXSIZE     (nsizes - 1)              // индекс наибольшего класса
 #define BLK_SIZE(k) ((1L << (k)) * LEAF_SIZE) // Size of block at size k
 #define HEAP_SIZE   BLK_SIZE(MAXSIZE)
 #define NBLK(k)     (1 << (MAXSIZE - k)) // Number of block at size k
 #define ROUNDUP(n, sz)                                                         \
   (((((n) - 1) / (sz)) + 1) * (sz)) // Round up to the next multiple of sz
 
-typedef struct list Bd_list;
-
-// The allocator has sz_info for each size k. Each sz_info has a free
-// list, an array alloc to keep track which blocks have been
-// allocated, and an split array to to keep track which blocks have
-// been split.  The arrays are of type char (which is 1 byte), but the
-// allocator uses 1 bit per block (thus, one char records the info of
-// 8 blocks).
-struct sz_info {
-  Bd_list free;
-  char *alloc;
-  char *split;
-};
-typedef struct sz_info Sz_info;
-
-static Sz_info *bd_sizes;
+static struct list *free_lists;
+// Бит пары равен 1, если свободен ровно один блок.
+static char *split_bits;
+static char *pair_bits;
 static void *bd_base; // start address of memory managed by the buddy allocator
 static struct spinlock lock;
 
@@ -64,23 +52,31 @@ bit_clear(char *array, int index)
   array[index / 8] = (b & ~m);
 }
 
+static int
+bit_flip(char *array, int index)
+{
+  array[index / 8] ^= 1 << (index % 8);
+  return bit_isset(array, index);
+}
+
 // Print a bit vector as a list of ranges of 1 bits
 void
-bd_print_vector(char *vector, int len)
+bd_print_vector(char *vector, int start, int len)
 {
   int last, lb;
 
-  last = 1;
+  last = 0;
   lb = 0;
   for (int b = 0; b < len; b++) {
-    if (last == bit_isset(vector, b))
+    int bit = bit_isset(vector, start + b);
+    if (last == bit)
       continue;
     if (last == 1)
       printk(" [%d, %d)", lb, b);
     lb = b;
-    last = bit_isset(vector, b);
+    last = bit;
   }
-  if (lb == 0 || last == 1) {
+  if (last == 1) {
     printk(" [%d, %d)", lb, len);
   }
   printk("\n");
@@ -92,12 +88,14 @@ bd_print()
 {
   for (int k = 0; k < nsizes; k++) {
     printk("size %d (blksz %ld nblk %d): free list: ", k, BLK_SIZE(k), NBLK(k));
-    lst_print(&bd_sizes[k].free);
-    printk("  alloc:");
-    bd_print_vector(bd_sizes[k].alloc, NBLK(k));
+    lst_print(&free_lists[k]);
+    if (k < MAXSIZE) {
+      printk("  pairs:");
+      bd_print_vector(pair_bits, NBLK(k + 1), NBLK(k + 1));
+    }
     if (k > 0) {
       printk("  split:");
-      bd_print_vector(bd_sizes[k].split, NBLK(k));
+      bd_print_vector(split_bits, NBLK(k), NBLK(k));
     }
   }
 }
@@ -124,6 +122,13 @@ blk_index(int k, char *p)
   return n / BLK_SIZE(k);
 }
 
+// Корень — 1, потомки — 2*i и 2*i+1.
+static int
+node_index(int k, char *p)
+{
+  return NBLK(k) + blk_index(k, p);
+}
+
 // Convert a block index at size k back into an address
 void *
 addr(int k, int bi)
@@ -143,7 +148,7 @@ bd_malloc(uint64 nbytes)
   // Find a free block >= nbytes, starting with smallest k possible
   fk = firstk(nbytes);
   for (k = fk; k < nsizes; k++) {
-    if (!lst_empty(&bd_sizes[k].free))
+    if (!lst_empty(&free_lists[k]))
       break;
   }
   if (k >= nsizes) { // No free blocks?
@@ -152,15 +157,16 @@ bd_malloc(uint64 nbytes)
   }
 
   // Found a block; pop it and potentially split it.
-  char *p = lst_pop(&bd_sizes[k].free);
-  bit_set(bd_sizes[k].alloc, blk_index(k, p));
+  char *p = lst_pop(&free_lists[k]);
+  if (k < MAXSIZE)
+    bit_flip(pair_bits, node_index(k + 1, p));
   for (; k > fk; k--) {
     // split a block at size k and mark one half allocated at size k-1
     // and put the buddy on the free list at size k-1
     char *q = p + BLK_SIZE(k - 1); // p's buddy
-    bit_set(bd_sizes[k].split, blk_index(k, p));
-    bit_set(bd_sizes[k - 1].alloc, blk_index(k - 1, p));
-    lst_push(&bd_sizes[k - 1].free, q);
+    bit_set(split_bits, node_index(k, p));
+    bit_flip(pair_bits, node_index(k, p));
+    lst_push(&free_lists[k - 1], q);
   }
   release(&lock);
 
@@ -171,12 +177,12 @@ bd_malloc(uint64 nbytes)
 int
 size(char *p)
 {
-  for (int k = 0; k < nsizes; k++) {
-    if (bit_isset(bd_sizes[k + 1].split, blk_index(k + 1, p))) {
+  for (int k = 0; k < MAXSIZE; k++) {
+    if (bit_isset(split_bits, node_index(k + 1, p))) {
       return k;
     }
   }
-  return 0;
+  return MAXSIZE;
 }
 
 // Free memory pointed to by p, which was earlier allocated using
@@ -191,11 +197,11 @@ bd_free(void *p)
   for (k = size(p); k < MAXSIZE; k++) {
     int bi = blk_index(k, p);
     int buddy = (bi % 2 == 0) ? bi + 1 : bi - 1;
-    bit_clear(bd_sizes[k].alloc, bi);          // free p at size k
-    if (bit_isset(bd_sizes[k].alloc, buddy)) { // is buddy allocated?
-      break;                                   // break out of loop
-    }
-    // budy is free; merge with buddy
+    int parent = node_index(k + 1, p);
+    if (bit_flip(pair_bits, parent))
+      break;  // Свободен только p.
+
+    // Оба блока свободны, объединяем.
     q = addr(k, buddy);
     lst_remove(q); // remove buddy from free list
     if (buddy % 2 == 0) {
@@ -203,9 +209,9 @@ bd_free(void *p)
     }
     // at size k+1, mark that the merged buddy pair isn't split
     // anymore
-    bit_clear(bd_sizes[k + 1].split, blk_index(k + 1, p));
+    bit_clear(split_bits, parent);
   }
-  lst_push(&bd_sizes[k].free, p);
+  lst_push(&free_lists[k], p);
   release(&lock);
 }
 
@@ -230,7 +236,7 @@ _log2(uint64 n)
   return k;
 }
 
-// Mark memory from [start, stop), starting at size 0, as allocated.
+// Отметить блоки с резервом как разбитые.
 void
 bd_mark(void *start, void *stop)
 {
@@ -239,35 +245,28 @@ bd_mark(void *start, void *stop)
   if (((uint64)start % LEAF_SIZE != 0) || ((uint64)stop % LEAF_SIZE != 0))
     panic("bd_mark");
 
-  for (int k = 0; k < nsizes; k++) {
+  for (int k = 1; k < nsizes; k++) {
     bi = blk_index(k, start);
     bj = blk_index_next(k, stop);
-    for (; bi < bj; bi++) {
-      if (k > 0) {
-        // if a block is allocated at size k, mark it as split too.
-        bit_set(bd_sizes[k].split, bi);
-      }
-      bit_set(bd_sizes[k].alloc, bi);
-    }
+    for (; bi < bj; bi++)
+      bit_set(split_bits, NBLK(k) + bi);
   }
 }
 
-// If a block is marked as allocated and the buddy is free, put the
-// buddy on the free list at size k.
-int
-bd_initfree_pair(int k, int bi)
+// Добавить единственный свободный блок пары.
+static int
+bd_initfree_pair(int k, int bi, int left, int right)
 {
-  int buddy = (bi % 2 == 0) ? bi + 1 : bi - 1;
-  int free = 0;
-  if (bit_isset(bd_sizes[k].alloc, bi) != bit_isset(bd_sizes[k].alloc, buddy)) {
-    // one of the pair is free
-    free = BLK_SIZE(k);
-    if (bit_isset(bd_sizes[k].alloc, bi))
-      lst_push(&bd_sizes[k].free, addr(k, buddy)); // put buddy on free list
-    else
-      lst_push(&bd_sizes[k].free, addr(k, bi)); // put bi on free list
-  }
-  return free;
+  int buddy = bi ^ 1;
+  int block_free = left <= bi && bi < right;
+  int buddy_free = left <= buddy && buddy < right;
+  if (block_free == buddy_free)
+    return 0;
+
+  char *p = addr(k, block_free ? bi : buddy);
+  bit_set(pair_bits, node_index(k + 1, p));
+  lst_push(&free_lists[k], p);
+  return BLK_SIZE(k);
 }
 
 // Initialize the free lists for each size k.  For each size k, there
@@ -281,28 +280,27 @@ bd_initfree(void *bd_left, void *bd_right)
   for (int k = 0; k < MAXSIZE; k++) { // skip max size
     int left = blk_index_next(k, bd_left);
     int right = blk_index(k, bd_right);
-    free += bd_initfree_pair(k, left);
-    if (right <= left)
+    free += bd_initfree_pair(k, left, left, right);
+    if (right / 2 <= left / 2)
       continue;
-    free += bd_initfree_pair(k, right);
+    free += bd_initfree_pair(k, right, left, right);
   }
   return free;
 }
 
 // Mark the range [bd_base,p) as allocated
-int
-bd_mark_data_structures(char *p)
+void
+bd_mark_data_structures(char *p, char *metadata)
 {
-  int meta = p - (char *)bd_base;
+  int meta = p - metadata;
   printk("bd: %d meta bytes for managing %ld bytes of memory\n", meta,
          BLK_SIZE(MAXSIZE));
   bd_mark(bd_base, p);
-  return meta;
 }
 
 // Mark the range [end, HEAPSIZE) as allocated
 int
-bd_mark_unavailable(void *end, void *left)
+bd_mark_unavailable(void *end)
 {
   int unavailable = BLK_SIZE(MAXSIZE) - (end - bd_base);
   if (unavailable > 0)
@@ -318,60 +316,46 @@ bd_mark_unavailable(void *end, void *left)
 void
 bd_init(void *base, void *end)
 {
-  char *p = (char *)ROUNDUP((uint64)base, LEAF_SIZE);
-  int sz;
-
+  char *metadata = (char *)ROUNDUP((uint64)base, LEAF_SIZE);
+  char *p = metadata;
   initlock(&lock, "buddy");
-  bd_base = (void *)p;
+  // Сетка выровнена по странице, метаданные идут за ядром.
+  bd_base = (void *)PGROUNDDOWN((uint64)base);
 
-  // compute the number of sizes we need to manage [base, end)
-  nsizes = _log2(((char *)end - p) / LEAF_SIZE) + 1;
-  if ((char *)end - p > BLK_SIZE(MAXSIZE)) {
+  // Число классов размеров.
+  uint64 span = (char *)end - (char *)bd_base;
+  nsizes = _log2(span / LEAF_SIZE) + 1;
+  if (span > BLK_SIZE(MAXSIZE)) {
     nsizes++; // round up to the next power of 2
   }
 
   printk("bd: memory sz is %ld bytes; allocate an size array of length %d\n",
-         (char *)end - p, nsizes);
+         span, nsizes);
 
-  // allocate bd_sizes array
-  bd_sizes = (Sz_info *)p;
-  p += sizeof(Sz_info) * nsizes;
-  memset(bd_sizes, 0, sizeof(Sz_info) * nsizes);
+  free_lists = (struct list *)p;
+  p += sizeof(*free_lists) * nsizes;
+  for (int k = 0; k < nsizes; k++)
+    lst_init(&free_lists[k]);
 
-  // initialize free list and allocate the alloc array for each size k
-  for (int k = 0; k < nsizes; k++) {
-    lst_init(&bd_sizes[k].free);
-    sz = sizeof(char) * ROUNDUP(NBLK(k), 8) / 8;
-    bd_sizes[k].alloc = p;
-    memset(bd_sizes[k].alloc, 0, sz);
-    p += sz;
-  }
-
-  // allocate the split array for each size k, except for k = 0, since
-  // we will not split blocks of size k = 0, the smallest size.
-  for (int k = 1; k < nsizes; k++) {
-    sz = sizeof(char) * (ROUNDUP(NBLK(k), 8)) / 8;
-    bd_sizes[k].split = p;
-    memset(bd_sizes[k].split, 0, sz);
-    p += sz;
-  }
+  // Внутренние узлы: от 1 до NBLK(0) - 1.
+  int bytes = ROUNDUP(NBLK(0), 8) / 8;
+  split_bits = p;
+  pair_bits = p + bytes;
+  memset(p, 0, 2 * bytes);
+  p += 2 * bytes;
   p = (char *)ROUNDUP((uint64)p, LEAF_SIZE);
 
-  // done allocating; mark the memory range [base, p) as allocated, so
-  // that buddy will not hand out that memory.
-  int meta = bd_mark_data_structures(p);
-
-  // mark the unavailable memory range [end, HEAP_SIZE) as allocated,
-  // so that buddy will not hand out that memory.
-  int unavailable = bd_mark_unavailable(end, p);
-  void *bd_end = bd_base + BLK_SIZE(MAXSIZE) - unavailable;
+  // Зарезервировать ядро, метаданные и недоступную память.
+  bd_mark_data_structures(p, metadata);
+  int unavailable = bd_mark_unavailable(end);
+  char *bd_end = bd_base + BLK_SIZE(MAXSIZE) - unavailable;
 
   // initialize free lists for each size k
   int free = bd_initfree(p, bd_end);
 
   // check if the amount that is free is what we expect
-  if (free != BLK_SIZE(MAXSIZE) - meta - unavailable) {
-    printk("free %d %ld\n", free, BLK_SIZE(MAXSIZE) - meta - unavailable);
+  if (free != bd_end - p) {
+    printk("free %d %ld\n", free, bd_end - p);
     panic("bd_init: free mem");
   }
 }
